@@ -76,7 +76,7 @@ The lab era required a per-boot `sysctl` incantation. Productization:
   engine's 12-attempt budget + pending flag),
 - boot-arg baseline separated from sysctl keys (a real bug where every
   engine tick reset the boot-arg was found and fixed by A/B),
-- fuses: `latsof-auto=0` (boot) / `auto=0` (runtime).
+- fuses: `latsof_auto=0` (boot) / `auto=0` (runtime).
 
 Verified: mic ready ~3.5 s after boot, zero user action, speakers untouched.
 

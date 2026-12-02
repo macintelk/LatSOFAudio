@@ -13,7 +13,7 @@ Comet Lake 之后的 Intel 笔记本，内置麦克风（PDM 数字麦）接在 
 1. **VT-d 静默吞掉 DSP 侧 DMA**——DSP master 的 PCIe 取数在 macOS VT-d 域中无映射，被丢弃且**连故障位都不置**。修复：OC `Kernel → Quirks → DisableIoMapper = true`。
 2. **BDL 地址被截断**——VT-d 关闭后，`IODMACommand` 的 32 位地址位对 >4GB 物理页强做 <4GB 重映射（`bdlBus ≠ bdlPhys`）→ ROM/loader 读到垃圾描述符。修复：改用 64 位 BDL 寻址（Linux 在 CML 上同样如此）。
 3. **永远不要在 AppleHDA 活着时劫持 HDA 命令环**——早期设计让 kext 代答 CORB/RIRB codec 命令（hdaInit=3）。SOF 固件常驻后，这会吞掉 AppleHDA 在飞的 verb（实测 58 条）→ codec 命令通道失同步 → AppleHDA 播放 StartIO 永久死锁在控制器锁上 → **任何 App 出声即全机冻结**。生产档 `hdaInit=0`，完全不碰 AppleHDA 的领地。
-4. **产品化**——开机自动装载：重试引擎合成生产参数串、DSP 初始化恒 defer 离开 matching 线程、自动 arm，开机约 3.5 秒麦克风就位，用户零操作。保险丝：boot-arg `latsof-auto=0`（持久）/ `sysctl kern.latsof_lab="auto=0"`（运行时）。
+4. **产品化**——开机自动装载：重试引擎合成生产参数串、DSP 初始化恒 defer 离开 matching 线程、自动 arm，开机约 3.5 秒麦克风就位，用户零操作。保险丝：boot-arg `latsof_auto=0`（持久）/ `sysctl kern.latsof_lab="auto=0"`（运行时）。
 5. **TCC 麦克风权限**——以上全部修好后，App 录不进去还可能是 macOS 隐私权限（TCC）没给。引擎日志里音频在流、App 收不到就是它。TCC 在 **App 启动时**评估：完全退出（Cmd+Q）重开即生效。
 
 完整的取证式排障故事（spindump 死锁铁证、DPIB 只读分水岭、"一次开机 ≈ 8 个实验格"预算制、A/B 开机判定矩阵）见 [docs/JOURNEY.md](docs/JOURNEY.md)。

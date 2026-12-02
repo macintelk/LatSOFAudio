@@ -21,7 +21,7 @@ Reproducing this on another machine means peeling all five layers, in roughly th
 1. **VT-d silently kills DSP-side DMA.** The DSP master's PCIe fetches have no mapping in the macOS VT-d domain and are dropped with *zero* error bits set. Fix: OpenCore `Kernel → Quirks → DisableIoMapper = true` (cost ≈ 0 on hackintosh).
 2. **BDL address truncation.** With VT-d off, `IODMACommand` with 32-bit address bits force-remaps >4 GB physical pages into a bogus <4 GB bus address (`bdlBus ≠ bdlPhys`) → the ROM/loader reads garbage descriptors. Fix: use 64-bit BDL addressing (`abits=64`), matching what Linux does on CML.
 3. **Never hijack the HDA command ring while AppleHDA is alive.** An early design let the kext answer codec verbs on the CORB/RIRB ring ("hdaInit=3"). Once SOF firmware stays resident, this desyncs AppleHDA's codec command channel (58 in-flight verbs swallowed) and AppleHDA's playback StartIO deadlocks forever on a controller lock — full system freeze when any app plays audio. Production mode uses `hdaInit=0` and touches nothing AppleHDA owns.
-4. **Productization.** Boot-time auto-load: the retry engine synthesizes a production parameter string, defers DSP init off the matching thread, and arms itself — microphone is ready ~3.5 s after boot with zero user action. Fuses: boot-arg `latsof-auto=0` (persistent) or `sysctl kern.latsof_lab="auto=0"` (runtime).
+4. **Productization.** Boot-time auto-load: the retry engine synthesizes a production parameter string, defers DSP init off the matching thread, and arms itself — microphone is ready ~3.5 s after boot with zero user action. Fuses: boot-arg `latsof_auto=0` (persistent) or `sysctl kern.latsof_lab="auto=0"` (runtime).
 5. **TCC.** After all of the above, apps still record silence if macOS privacy (TCC) hasn't granted them microphone access. Engine logs are the giveaway: audio flows, app gets nothing. Grant via System Settings, or note that TCC is evaluated **at app launch** — fully quit (Cmd+Q) and relaunch.
 
 The full forensic debugging story — spindump deadlock evidence, the DPIB read-only watershed, the "one boot = 8 experiments" budget, A/B boot matrices — is in [docs/JOURNEY.md](docs/JOURNEY.md).
@@ -91,7 +91,7 @@ The engine registers as the default input; any app can record immediately.
 
 | Fuse | Scope | Effect |
 |---|---|---|
-| boot-arg `latsof-auto=0` | next boot | disable production auto-load entirely (kext stays parked) |
+| boot-arg `latsof_auto=0` | next boot | disable production auto-load entirely (kext stays parked) |
 | `sudo sysctl -w kern.latsof_lab="auto=0"` | running system | same, without reboot |
 | explicit lab string via `kern.latsof_lab` | one shot | override any production default for a single experiment |
 
