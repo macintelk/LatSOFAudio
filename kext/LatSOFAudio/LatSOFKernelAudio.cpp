@@ -258,6 +258,10 @@ void LatSOFKernelAudioEngine::stampAt(bool incrementLoop, AbsoluteTime at,
 
 // Position read that distinguishes "unknown" from "frame 0".
 bool LatSOFKernelAudioEngine::readPosition(UInt32 *posOut) {
+    // patch-69: sleep window = do not touch the PCI bus at all. Same
+    // contract as !capturePositionValid(): the free-run path in
+    // wrapTimerFired takes over and keeps the timeline alive without MMIO.
+    if (owner && owner->sleepPressureActive()) return false;
     if (!owner || !owner->capturePositionValid()) return false;
     *posOut = getCurrentSampleFrame();
     return true;
@@ -294,6 +298,10 @@ bool LatSOFKernelAudioEngine::readPosition(UInt32 *posOut) {
 // BEFORE the spin.
 bool LatSOFKernelAudioEngine::readPositionAtEdge(UInt32 *posOut, AbsoluteTime *tOut) {
     UInt32 p0;
+    // patch-69: never spin on the position register while sleep pressure is
+    // up — the spin is a tight MMIO loop, the worst possible thing to run
+    // against a bus PM is turning off.
+    if (owner && owner->sleepPressureActive()) return false;
     if (!readPosition(&p0)) return false;
 
     AbsoluteTime start;
@@ -329,6 +337,14 @@ bool LatSOFKernelAudioEngine::readPositionAtEdge(UInt32 *posOut, AbsoluteTime *t
 
 IOReturn LatSOFKernelAudioEngine::performAudioEngineStart() {
     if (!owner) return kIOReturnNotReady;
+    // patch-69: refuse a start that lands inside the sleep window. The
+    // family PM path can call this as it enters sleep (it pauses Running
+    // engines, but a client racing the lid close can land a start in the
+    // same instant). Starting capture here would run PCM_PARAMS/TRIG_START
+    // polls — up to 1 s of MMIO — against a bus PM is turning off. The
+    // refusal makes the family retry; the engine-resume latch covers any
+    // session the family had already promised to bring back.
+    if (owner->sleepPressureActive()) return kIOReturnNotReady;
     // Gated entry; routed through the owner's commandGate (the family does
     // NOT reliably deliver this on the owner's workloop — its device PM
     // runs a private loop — so runAction is load-bearing, not paranoia).

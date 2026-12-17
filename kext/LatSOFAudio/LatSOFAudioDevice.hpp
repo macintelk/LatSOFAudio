@@ -94,6 +94,12 @@ public:
     // increment. The engine asks this first and skips the poll instead.
     bool     capturePositionValid() const { return hwReady && isCapturing; }
 
+    // patch-69: sleep pressure (see the gSleepPressure block comment in the
+    // device .cpp). The engine's position reader and edge spin run UNGATED
+    // at IO rate on the same workloop; this tells them when the PCI bus is
+    // being power-gated so they stop touching it.
+    bool     sleepPressureActive() const { return gSleepPressureDevice; }
+
     // kernel-mic: entry points for LatSOFKernelAudioEngine. Routed through
     // the commandGate rather than calling the gated forms directly: both
     // audio classes override getWorkLoop to return ours, so family
@@ -136,6 +142,12 @@ private:
     IOTimerEventSource *jackTimer;
     void jackPoll(IOTimerEventSource *sender);
 
+    // patch-69: mirror of the file-static gSleepPressure latch, refreshed
+    // on every write (single writer: the PM interest thread / gated PM
+    // paths). A plain bool member read is always safe; the volatile static
+    // stays the primary latch for the .cpp loops.
+    bool gSleepPressureDevice;
+
     // Serialization: all hw-touching paths (setPowerState, UserClient methods,
     // WillSleep message, jackPoll) run on the same workloop via commandGate.
     // Eliminates races between PM callbacks and user path — the root cause
@@ -151,6 +163,11 @@ private:
     static IOReturn    sPowerInterestHandler(void *target, void *refCon,
                                              UInt32 messageType, IOService *provider,
                                              void *messageArg, vm_size_t argSize);
+
+    // patch-69: publish the sleep-pressure latch to this object (mirror of
+    // the file-static gSleepPressure; see the member comment). Runs on the
+    // PM thread — a plain member store, same single-writer discipline.
+    void     publishSleepPressure(bool on);
 
     // Gated implementations. Callers must already hold workloop (either via
     // commandGate->runAction, or by running inside a workloop event source
@@ -180,18 +197,19 @@ private:
     void     fastMute();
 
     // IOCommandGate::Action static wrappers.
+    // patch-69: s_handleWillSleep / s_handleWakeNotice / s_handleClamshellChange
+    // deleted — the PM interest handler runs their bodies inline (gate-free)
+    // so a wedged audio workloop can never park the PM thread; see the
+    // gSleepPressure block comment in the .cpp.
     static IOReturn s_setPowerState(OSObject *o, void *a0, void *, void *, void *);
     static IOReturn s_startPlayback(OSObject *o, void *, void *, void *, void *);
     static IOReturn s_stopPlayback (OSObject *o, void *, void *, void *, void *);
     static IOReturn s_startCapture (OSObject *o, void *, void *, void *, void *);
     static IOReturn s_stopCapture  (OSObject *o, void *, void *, void *, void *);
-    static IOReturn s_handleWillSleep(OSObject *o, void *, void *, void *, void *);
-    static IOReturn s_handleWakeNotice(OSObject *o, void *, void *, void *, void *);
     static IOReturn s_engineStartCapture(OSObject *o, void *, void *, void *, void *);
     static IOReturn s_engineRequestResume(OSObject *o, void *, void *, void *, void *);
     static IOReturn s_kernelAudioTeardown(OSObject *o, void *a0, void *, void *, void *);
     static IOReturn s_clearKernelAudio(OSObject *o, void *, void *, void *, void *);
-    static IOReturn s_handleClamshellChange(OSObject *o, void *closed, void *, void *, void *);
 
     // Hardware init (called from start() and setPowerState on wake)
     bool initDSP();

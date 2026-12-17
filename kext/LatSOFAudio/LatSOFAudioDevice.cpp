@@ -795,6 +795,59 @@ static bool gSleptOnce = false;
 // the executor across the whole WillSleep -> wake span race-free.
 static bool gSleepImminent = false;
 
+// LATITUDE FORK patch-69: sleep pressure vs. the audio workloop.
+//
+// Field failure: closing the lid or idle-sleep sometimes never completes —
+// the machine hangs in the transition with no panic log. The kext's own
+// comments (see shutdownForSleepGated) document that macOS PM can start
+// gating PCI power before setPowerState(0) returns, turning any
+// rd32(hdaBase,...) into an INFINITE hang on the PCI bus. But the pre-fix
+// code had three structural exposures to exactly that window:
+//
+//   1. kIOMessageSystemWillSleep arrived on the PM thread and queued behind
+//      commandGate->runAction before doing ANYTHING — while the gate can be
+//      legitimately held for seconds by initDSP's poll chains (GCAP 500 ms,
+//      CRST 1 s + 750 ms settle, ROM IPC 500 ms, keeper up to 3 s, FW_READY
+//      1 s, 8 topology IPCs at up to 500 ms each). Worse: a tick that
+//      starts AFTER PM began gating power hangs forever in its first MMIO,
+//      holding the gate — and then the PM thread's runAction never runs,
+//      never mutes, and sleep is blocked by us.
+//
+//   2. jackPoll fires every 500 ms unconditionally and does MMIO at the top
+//      (outputSdBusyState) and in the AFG block — with no sleep-window
+//      check whatsoever. A tick landing in the PM power-gating window is
+//      the same infinite MMIO hang, and it can also dispatch a full
+//      initDSP() INTO the window (gWakeReinitPending survives until
+//      setPowerState(0) clears it, so a retry engine mid-round when sleep
+//      starts keeps burning its 1.5 s cadence straight through sleep entry).
+//
+//   3. Every long poll loop in initDSP was unbounded WITH RESPECT TO SLEEP:
+//      their exits (cleanup:/done:) already restore the borrowed descriptor
+//      and are safe to reach early, but nothing told them sleep had begun.
+//
+// The fix, in the same single-writer discipline as the other latches:
+//   - sPowerInterestHandler is now GATE-FREE: it latches gSleepPressure
+//     IMMEDIATELY on kIOMessageSystemWillSleep and runs the (memory-only)
+//     fast-mute inline, so the PM thread returns in bounded time even if
+//     the audio workloop is wedged inside an MMIO hang. It is the earliest
+//     signal the kernel gives. It is cleared only at a real wake/abort
+//     (the same messages that clear gSleepImminent) and by setPowerState's
+//     wake arm — never by the loops themselves (they may only read it).
+//   - Every bounded MMIO poll loop and the keeper window check it and abort
+//     EARLY. Aborts land on the existing cleanup:/done: exits, which already
+//     do sdRestore + buffer frees — reaching them a second earlier than the
+//     timeout would have is byte-identical to a timeout.
+//   - jackPoll takes its 500 ms tick completely MMIO-silent while sleep
+//     pressure is up: no busy-state reads, no AFG verbs, no I2C, no
+//     initDSP dispatch. The retry engine is re-armed fresh at wake anyway
+//     (setPowerStateGated resets its budget), so a tick skipped during the
+//     ~2 s sleep entry buys nothing lost.
+//   - The ungated position readers (getCapturePosition/getSamplePosition)
+//     return their !hwReady value while pressure is up — they are
+//     deliberately not gated (see the wrappers comment), so on a dying bus
+//     they would otherwise be the cheapest possible way to hang a thread.
+static volatile bool gSleepPressure = false;
+
 // LATITUDE FORK patch-24: capture re-arm across sleep.
 //
 // The HAL plugin has no wake awareness at all — no interest notification, no
@@ -853,7 +906,14 @@ static bool gHotRecovery = false;
 static char gLastInitFail[40] = "";
 
 static bool poll32(volatile UInt8 *b, UInt32 o, UInt32 mask, UInt32 val, UInt32 usec) {
+    // patch-69: abort on sleep pressure. Every wait this helper serves is
+    // one the hardware may stop satisfying mid-loop the instant PM begins
+    // gating PCI power — and each MMIO read is then an infinite hang with
+    // no panic log (see the gSleepPressure block comment). Returning
+    // false here lands the caller on its existing timeout/abort path,
+    // which is byte-identical to a timeout, just a second earlier.
     for (UInt32 t = 0; t < usec; t += 500) {
+        if (gSleepPressure) return false;
         if ((rd32(b, o) & mask) == val) return true;
         IODelay(500);
     }
@@ -1071,6 +1131,7 @@ bool LatSOFAudioDevice::init(OSDictionary *d) {
     lastJackState = false; jackTimer = nullptr;
     commandGate = nullptr; rootDomain = nullptr; powerNotifier = nullptr;
     kernelAudio = nullptr;
+    gSleepPressureDevice = false;   // patch-69: mirror of the file-static latch
     sharedDmaBuf = nullptr; sharedBdlBuf = nullptr;
     capDmaBuf = nullptr; capBdlBuf = nullptr;
     flagsBuf = nullptr;
@@ -1696,6 +1757,18 @@ bool LatSOFAudioDevice::initDSP() {
     struct InitGuard { bool &f; InitGuard(bool &f_) : f(f_) {} ~InitGuard() { f = false; } } initGuard(gInitInProgress);
     gInitInProgress = true;
 
+    // patch-69: sleep-pressure bail at the earliest point. This closes the
+    // microsecond race where WillSleep arrives between jackPoll's tick-top
+    // check and this entry — and, more importantly, keeps the patch-17 PCI
+    // D0 restore below from actively fighting the D3 PM is walking toward.
+    // hwReady stays false; the wake arm re-arms the retry engine with fresh
+    // budgets, so nothing is lost by bailing here.
+    if (gSleepPressure) {
+        setProperty("Status", "aborted: sleep (initDSP entry)");
+        IOLog("LatSOF: %s\n", "initDSP bailed: sleep pressure");
+        return false;
+    }
+
     // ===================== patch-46 SAFETY GATE =====================
     // Read the lab bench FIRST, before a single MMIO read or PCI config
     // cycle. The old code called labRegister() ~600 lines further down, so a
@@ -1782,6 +1855,10 @@ bool LatSOFAudioDevice::initDSP() {
         int tries = 0;
         UInt16 g = rd16(hda, HDA_GCAP);
         while ((g == 0xFFFF || g == 0x0000) && tries < 50) {   // patch-22: retries replace the long wait
+            if (gSleepPressure) {   // patch-69: bus is being power-gated — the
+                setProperty("Status", "aborted: sleep (GCAP wait)");
+                return false;       // next read could hang forever
+            }
             IOSleep(10);
             g = rd16(hda, HDA_GCAP);
             tries++;
@@ -1805,6 +1882,10 @@ bool LatSOFAudioDevice::initDSP() {
     {
         int tries = 0;
         while (!(rd32(hda, HDA_GCTL) & 1U) && tries < 100) {   // patch-22: retries replace the long wait
+            if (gSleepPressure) {   // patch-69: see the GCAP wait above
+                setProperty("Status", "aborted: sleep (CRST wait)");
+                return false;
+            }
             IOSleep(10);
             tries++;
         }
@@ -3119,6 +3200,13 @@ bool LatSOFAudioDevice::initDSP() {
         if (imrBoot) {
             UInt32 last = 0;
             for (int t = 0; t < 3000; t++) {
+                if (gSleepPressure) {   // patch-69: abort the IMR window;
+                    // same iccmax teardown as the neighbouring timeout
+                    // paths — a bare goto would leak iccBuf/iccBdl
+                    if (iccOn) { iccmaxTeardown(hda, iccSd, ppCap, iccPpBit, iccGb); iccOn = false; freeDma(iccBuf); freeDma(iccBdl); }
+                    setProperty("Status", "aborted: sleep (IMR wait)");
+                    goto cleanup;
+                }
                 last = rd32(dsp, ROM_STATUS);
                 if ((last & 0xFFFFFF) == FSR_STATE_FW_ENTERED) { imrDone = true; break; }
                 if (t == 0 || (t % 500) == 499)
@@ -3133,6 +3221,12 @@ bool LatSOFAudioDevice::initDSP() {
         } else {
         { bool ok = false;
           for (int t = 0; t < 300; t++) {
+              if (gSleepPressure) {   // patch-69: abort the INIT_DONE wait;
+                  // iccmax teardown as on the INIT_DONE timeout beside us
+                  if (iccOn) { iccmaxTeardown(hda, iccSd, ppCap, iccPpBit, iccGb); iccOn = false; freeDma(iccBuf); freeDma(iccBdl); }
+                  setProperty("Status", "aborted: sleep (INIT_DONE wait)");
+                  goto cleanup;
+              }
               if ((rd32(dsp, ROM_STATUS) & 0xFFFFFF) == FSR_INIT_DONE) { ok = true; break; }
               IOSleep(1);
           }
@@ -3409,6 +3503,13 @@ bool LatSOFAudioDevice::initDSP() {
           UInt32 dpibw = labU32("dpibw", 0);
           UInt32 dpibwHits = 0;
           for (int t = 0; t < tMax; t++) {
+              if (gSleepPressure) {   // patch-69: stop touching a bus being
+                  // power-gated; the next rd32 could be the hang. iccmax
+                  // scratch teardown as on the timeout paths below us.
+                  if (iccOn) { iccmaxTeardown(hda, iccSd, ppCap, iccPpBit, iccGb); iccOn = false; freeDma(iccBuf); freeDma(iccBdl); }
+                  setProperty("Status", "aborted: sleep (keeper window)");
+                  goto cleanup;
+              }
               romRaw = rd32(dsp, ROM_STATUS);
               romSt = romRaw & 0xFFFFFF;        // patch-35: state code = low 24
               romErr = rd32(dsp, ROM_STATUS + 0x4);
@@ -3624,6 +3725,10 @@ bool LatSOFAudioDevice::initDSP() {
 
         { bool ready = false;
           for (int t = 0; t < 1000; t++) {
+              if (gSleepPressure) {   // patch-69: abort the FW_READY wait
+                  setProperty("Status", "aborted: sleep (FW_READY wait)");
+                  goto cleanup;
+              }
               if (rd32(dsp, IPC_HIPCTDR) & IPC_BUSY) { ready = true; break; }
               IOSleep(1);
           }
@@ -3981,7 +4086,11 @@ setProperty("Status", "Ready for UserClient"), IOLog("LatSOF: %s\n", "Ready for 
         // invalid snapshot having written nothing — publishing SD-Final there
         // would invite a field-for-field comparison against a STALE SD-Borrow
         // and read as a contract violation that never happened.
-        if (snap.valid) { char f[128];
+        // patch-69: pure telemetry (7 MMIO reads for the ioreg proof, after
+        // sdRestore has already fulfilled the actual contract). Skipped while
+        // sleep pressure is up: on a bus PM is gating, telemetry is the one
+        // category of MMIO we can drop to zero without breaking anything.
+        if (snap.valid && !gSleepPressure) { char f[128];
           snprintf(f, sizeof(f),
                    "sd%d ctl=0x%06x fmt=0x%04x bdl=0x%08x cbl=%u lvi=%u ppctl=0x%08x spiben=0x%08x",
                    sIdx, rd32(hda, sd) & 0x00FFFFFF, rd16(hda, sd + SD_REG_FMT),
@@ -4052,11 +4161,9 @@ void LatSOFAudioDevice::handleClamshellChangeGated(bool closed) {
     }
 }
 
-IOReturn LatSOFAudioDevice::s_handleClamshellChange(OSObject *o, void *closedArg, void *, void *, void *) {
-    bool closed = ((uintptr_t)closedArg & 0x1) != 0;
-    static_cast<LatSOFAudioDevice *>(o)->handleClamshellChangeGated(closed);
-    return kIOReturnSuccess;
-}
+// patch-69: s_handleClamshellChange deleted with the runAction indirection
+// (see the note above sPowerInterestHandler); the handler calls
+// handleClamshellChangeGated directly.
 
 void LatSOFAudioDevice::shutdownDSPGated() {
     if (!hdaBase || !dspBase) return;
@@ -4177,10 +4284,16 @@ IOReturn LatSOFAudioDevice::setPowerStateGated(unsigned long powerStateOrdinal) 
         // Sleep — use the fast path to prevent MMIO hang-on-sleep.
         gSleptOnce = true;            // see the latch comment: real wakes only
         gWakeReinitPending = false;   // patch-22: cancel any retry round
+        publishSleepPressure(true);   // patch-69: belt for sleeps that reach the
+                                      // PM pair without (or before) the
+                                      // general-interest WillSleep message
         shutdownForSleepGated();
     } else {
         gSleepImminent = false;   // round 4: unconditional — even on wakes
                                   // that skip re-init below
+        publishSleepPressure(false);   // patch-69: wake arm releases the latch
+                                  // even if the general-interest wake notice
+                                  // never arrived (e.g. BAR remap failure path)
         // Wake — full re-init. gSleptOnce keeps this off the initial PM
         // registration, including the patch-30 deferred-load case where
         // hwReady is legitimately still false at registration time.
@@ -4281,22 +4394,24 @@ IOReturn LatSOFAudioDevice::setPowerState(unsigned long powerStateOrdinal, IOSer
 // System-wide power messages arrive BEFORE setPowerState — use the WillSleep
 // hook to pre-mute while userspace is still alive, minimising the audible
 // DMA-loop window.
-void LatSOFAudioDevice::handleWillSleepGated() {
-    gSleepImminent = true;   // round 4: park the resume executor (see latch)
-    fastMute();
-}
-IOReturn LatSOFAudioDevice::s_handleWillSleep(OSObject *o, void *, void *, void *, void *) {
-    static_cast<LatSOFAudioDevice *>(o)->handleWillSleepGated();
-    return kIOReturnSuccess;
+// patch-69: single funnel for writing the sleep-pressure latch, so the
+// object mirror can never drift from the file-static. Callers: the PM
+// interest handler (all three arms), handleWillSleepGated, and
+// setPowerStateGated's sleep/wake arms.
+void LatSOFAudioDevice::publishSleepPressure(bool on) {
+    gSleepPressure = on;
+    gSleepPressureDevice = on;
 }
 
-// See sPowerInterestHandler: the sleep-parking latch must not survive a
-// sleep that never happened.
-IOReturn LatSOFAudioDevice::s_handleWakeNotice(OSObject *o, void *, void *, void *, void *) {
-    (void)o;
-    gSleepImminent = false;
-    return kIOReturnSuccess;
+void LatSOFAudioDevice::handleWillSleepGated() {
+    gSleepImminent = true;   // round 4: park the resume executor (see latch)
+    publishSleepPressure(true);   // patch-69: re-assert under the gate (serialized world)
+    fastMute();
 }
+// patch-69: s_handleWillSleep / s_handleWakeNotice deleted — the interest
+// handler runs their bodies inline (gate-free) since this patch; the
+// commandGate runAction indirection they existed for is what parked the PM
+// thread behind a wedged workloop and blocked sleep.
 
 // System-wide power event handler, registered via
 //   rootDomain->registerInterest(gIOGeneralInterest, ...).
@@ -4309,8 +4424,40 @@ IOReturn LatSOFAudioDevice::sPowerInterestHandler(void *target, void *refCon,
 {
     LatSOFAudioDevice *self = static_cast<LatSOFAudioDevice *>(target);
     if (!self) return kIOReturnSuccess;
+    // LATITUDE FORK patch-69: this handler runs on the PM thread and its
+    // RETURN is what lets the system sleep (the comment below: PM waits its
+    // full timeout otherwise — and if the thread never returns at all, PM
+    // itself is parked and the machine never sleeps). Pre-patch-69 every
+    // branch queued behind commandGate->runAction, so a workloop held for
+    // seconds inside an initDSP poll chain — or wedged forever on an MMIO
+    // read against a power-gated PCI bus (the "infinite hang, no panic
+    // log" the shutdownForSleepGated header comment documents) — parked
+    // the PM thread too. That is the "driver prevents sleep" field
+    // failure this patch exists for.
+    //
+    // All three bodies are memory-only on this fork, so they now run
+    // INLINE, gate-free, and the PM thread returns immediately in every
+    // case — wedged workloop included:
+    //   - WillSleep: two plain bool latches (single writer: this PM thread;
+    //     PM serializes interest messages, and WillSleep strictly precedes
+    //     every setPowerState(0) per the gSleepImminent latch comment) plus
+    //     fastMute(), whose i2c branch is dead on this board (i2cBase is
+    //     permanently null and isPlaying is always false with playback
+    //     refused) and whose bzero is idempotent against any concurrent
+    //     writer.
+    //   - wake/abort notices: clearing the same two bools.
+    //   - clamshell: one byte in the flags page (byte-atomic against the
+    //     plugin's reader) plus the dead i2c branch.
+    // The workloop observes the latches at its next instruction boundary
+    // (gSleepPressure is volatile; the readers are one plain load) and
+    // aborts its poll loops / skips its ticks — the serialization the
+    // runAction used to buy is now provided by the latches themselves.
     if (messageType == kIOMessageSystemWillSleep) {
-        if (self->commandGate) self->commandGate->runAction(&s_handleWillSleep);
+        self->publishSleepPressure(true);   // cross-thread, IMMEDIATE —
+                                            // in-flight poll loops read this
+                                            // and abort
+        self->handleWillSleepGated();   // memory-only (see above); name
+                                       // kept, gate-free since patch-69
     } else if (messageType == kIOMessageSystemWillPowerOn ||
                messageType == kIOMessageSystemHasPoweredOn ||
                messageType == kIOMessageSystemWillNotSleep) {
@@ -4321,12 +4468,18 @@ IOReturn LatSOFAudioDevice::sPowerInterestHandler(void *target, void *refCon,
         // without ever delivering our power-state pair, which would park the
         // resume executor for the rest of the session. These messages arrive
         // on every real wake and on every abort, so clearing here closes it.
-        if (self->commandGate) self->commandGate->runAction(&s_handleWakeNotice);
+        // patch-69: the cross-thread pressure latch releases on the same
+        // messages — an aborted sleep must unblock the poll loops and
+        // jackPoll exactly as a real wake does.
+        self->publishSleepPressure(false);
+        gSleepImminent = false;
     } else if (messageType == kIOPMMessageClamshellStateChange) {
         // arg bitfield: bit 0 (kClamshellStateBit) = clamshell closed.
-        if (self->commandGate) {
-            self->commandGate->runAction(&s_handleClamshellChange, messageArg);
-        }
+        // patch-69: gate-free (memory-only, see the block comment); a
+        // clamshell close is what initiates most sleeps, so queuing THIS
+        // behind a wedged workloop would hang PM before WillSleep even
+        // arrived.
+        self->handleClamshellChangeGated(((uintptr_t)messageArg & 0x1) != 0);
     }
     return kIOReturnSuccess;
 }
@@ -4399,6 +4552,32 @@ void LatSOFAudioDevice::stop(IOService *provider) {
 // ==================== Jack Detection Polling ====================
 
 void LatSOFAudioDevice::jackPoll(IOTimerEventSource *sender) {
+    // LATITUDE FORK patch-69: TOTAL silence while sleep pressure is up.
+    //
+    // This timer fires every 500 ms no matter what, and before patch-69 its
+    // very first act was an MMIO read (outputSdBusyState). A tick landing
+    // after PM began gating PCI power — the window this driver's own header
+    // documents as "rd32(hdaBase,...) = infinite hang, no panic log" — hung
+    // the audio workloop forever, and with it the PM thread queued behind
+    // commandGate->runAction: the machine never slept. The tick could also
+    // dispatch a full initDSP() into that window (the retry engine's
+    // gWakeReinitPending survives until setPowerState(0) clears it).
+    //
+    // So while gSleepPressure is set there is exactly ONE thing to do:
+    // re-arm the timer and leave. No register reads, no ICI verbs, no I2C,
+    // no initDSP, no engine-resume executor (the family may be mid-pause
+    // with capture already torn down — resume decisions belong to the wake
+    // arm, which re-latches and re-budgets everything). Reads of the latch
+    // itself are plain memory, always safe. The wake path re-arms the
+    // retry engine with a fresh 12-try budget, so ticks skipped during
+    // sleep entry cost nothing. (Re-arm inline rather than a goto to the
+    // tail label: a jump from here would cross the scope of locals like
+    // engineInUse declared between us and the label — ill-formed.)
+    if (gSleepPressure) {
+        if (sender) sender->setTimeoutMS(500);
+        return;
+    }
+
     // LATITUDE FORK patch-22: wake re-init retry engine. Lives here because
     // this timer already fires every 500 ms on the workloop regardless of
     // hwReady — exactly the cadence and exclusion context needed.
@@ -4990,7 +5169,10 @@ IOReturn LatSOFAudioDevice::stopPlaybackGated() {
 }
 
 UInt32 LatSOFAudioDevice::getSamplePosition() {
-    if (!hwReady) return 0;
+    // patch-69: ungated + high-frequency, same exposure as getCapturePosition
+    // above; playback is refused on this fork, but the guard is free and keeps
+    // the accessor safe if that ever changes.
+    if (!hwReady || gSleepPressure) return 0;
     // Use DPIB vendor-specific register (works in decouple mode, unlike LPIB)
     UInt32 dpib = rd32(hdaBase, HDA_VS_SDXDPIB_XBASE + HDA_VS_SDXDPIB_XINTERVAL * (UInt32)sIdx);
     return dpib / kLatSOF_BytesPerFrame;  // 4 bytes/frame (2ch S16)
@@ -5007,6 +5189,25 @@ IOReturn LatSOFAudioDevice::updateSPIB(UInt32 byteOffset) {
 // ==================== Capture Control ====================
 
 IOReturn LatSOFAudioDevice::startCaptureGated() {
+    // patch-69: sleep pressure refuses the start, but — like the !hwReady
+    // refusal below — a refusal is still a DEMAND for the plugin world: its
+    // StartIO only issues StartCapture on the 0->1 client transition, so a
+    // start swallowed here would leave the mic dead for that app's whole
+    // next session. Latch gWasCapturing; shutdownForSleepGated's OR keeps
+    // it, and the wake path (setPowerStateGated's re-arm + jackPoll's
+    // post-init re-arm) serves it once the DSP is verifiably back — the
+    // same restoration that covers a session held across sleep. The one
+    // thing NOT done here is the patch-32 engine re-arm: scheduling a
+    // rebuild now would only point the retry engine at a bus PM is turning
+    // off, and setPowerState(0) cancels the pending flag moments later
+    // anyway. The engine world is self-correcting: s_engineStartCapture
+    // clears the latch on any non-success, so this latch cannot strand a
+    // headless DMA there (and performAudioEngineStart's own sleep guard
+    // returns before we are even reached from that path).
+    if (gSleepPressure) {
+        gWasCapturing = true;
+        return kIOReturnNotReady;
+    }
     if (!hwReady || !capDmaBuf || !capBdlBuf) {
         // patch-26: a refused start is a DEMAND, not a no-op. The plugin
         // ignores this return, marks IO as running, and only re-issues
@@ -5196,6 +5397,16 @@ IOReturn LatSOFAudioDevice::stopCaptureGated() {
     // engine-resume latch (engineRequestResume), not by gWasCapturing, so
     // clearing here stays correct for every caller.
     gWasCapturing = false;
+    // patch-69: during the sleep window the only MMIO this body would do is
+    // against a bus PM is turning off (see the start refusal above). The
+    // flags reset is memory-only and is exactly what shutdownForSleepGated
+    // does a moment later anyway; PCI D3 stops the DMA. isCapturing was
+    // cleared by the family's pause path before we get here on the sleep
+    // entry, and setPowerStateGated clears it for the rest.
+    if (gSleepPressure) {
+        isCapturing = false;
+        return kIOReturnSuccess;
+    }
     if (!isCapturing) return kIOReturnSuccess;
 
     // Stop DMA
@@ -5254,7 +5465,15 @@ IOReturn LatSOFAudioDevice::stopCaptureGated() {
 }
 
 UInt32 LatSOFAudioDevice::getCapturePosition() {
-    if (!hwReady) return 0;
+    // patch-69: this accessor is deliberately UNGATED (see the wrappers
+    // comment) and called at IO rate from the engine — including after PM
+    // has begun gating PCI power. The rd32 below is exactly the "infinite
+    // hang, no panic log" shape the shutdownForSleepGated header warns
+    // about, on the one code path no lock protects. hwReady false after
+    // the sleep teardown keeps us out of the window for the deep part of
+    // sleep; gSleepPressure closes the entry/exit shoulders, where the
+    // register is still mapped but the bus is being turned off.
+    if (!hwReady || gSleepPressure) return 0;
     UInt32 dpib = rd32(hdaBase, HDA_VS_SDXDPIB_XBASE + HDA_VS_SDXDPIB_XINTERVAL * (UInt32)capIdx);
     return dpib / kLatSOF_CapBytesPerFrame;  // 8 bytes/frame (2ch S32)
 }
